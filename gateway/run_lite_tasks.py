@@ -46,28 +46,34 @@ def _body_from_history(event, history):
             return None
 
     quote_id = event.reply_to_message_id
-    for row in reversed(history):
-        if quote_id:
-            if str(row.get("platform_message_id") or row.get("message_id") or "") != str(quote_id):
-                continue
-            if row.get("role") not in {"user", "assistant"} or row.get("tool_calls"):
-                return None
-        elif row.get("role") != "user":
-            continue
-        if row.get("observed") or row.get("display_kind") or row.get("_compressed_summary"):
-            return None
-        body = row.get("content")
-        if not isinstance(body, str):
-            return None
-        prefix = _QPC_BODY.match(body.lstrip())
-        if prefix:
-            body = body.lstrip()[prefix.end():]
-        if not body.strip() or _QPC_CONTEXT.fullmatch(body.strip()):
-            return None
-        if not quote_id and _AMBIGUOUS_SOURCE.search(body.strip()):
-            return None
-        return body
-    return None
+    if quote_id:
+        row = next((item for item in reversed(history)
+                    if str(item.get("platform_message_id") or item.get("message_id") or "") == str(quote_id)), None)
+        if row is None and event.reply_to_text:
+            # Some delivered assistant rows have no transport ID. Require one exact match
+            # in the current transcript before using the adapter's quoted text.
+            matches = [item for item in history if item.get("content") == event.reply_to_text
+                       and item.get("role") in {"assistant", "user"} and not item.get("tool_calls")]
+            if len(matches) == 1:
+                row = matches[0]
+    else:
+        row = next((item for item in reversed(history) if item.get("role") == "user"), None)
+    if row is None or row.get("role") not in {"user", "assistant"} or row.get("tool_calls"):
+        return None
+    if (row.get("observed") or row.get("display_kind") or row.get("_compressed_summary")
+            or (row.get("display_metadata") or {}).get("qpc_receipt")):
+        return None
+    body = row.get("content")
+    if not isinstance(body, str):
+        return None
+    prefix = _QPC_BODY.match(body.lstrip())
+    if prefix:
+        body = body.lstrip()[prefix.end():]
+    if not body.strip() or _QPC_CONTEXT.fullmatch(body.strip()):
+        return None
+    if not quote_id and _AMBIGUOUS_SOURCE.search(body.strip()):
+        return None
+    return body
 
 
 def qpc_reply(event, history):

@@ -137,3 +137,14 @@ async def test_feishu_qpc_admission_delivery_and_durable_receipt(qpc_server, tmp
     assert len(finals) == 3
     assert finals[1][0] == delivered
     assert json.loads(finals[1][1])["qpc_receipt"]["record_id"] == "test-record"
+
+
+def test_quoted_assistant_text_requires_a_unique_message_in_the_same_transcript():
+    from types import SimpleNamespace
+    from gateway.run_lite_tasks import _body_from_history
+
+    event = SimpleNamespace(text="录入 QPC", reply_to_message_id="outbound-id", reply_to_text="试验记录")
+    message = {"role": "assistant", "content": "试验记录"}
+    assert _body_from_history(event, [message]) == "试验记录"
+    assert _body_from_history(event, [message, message]) is None
+    assert _body_from_history(event, [{"role": "user", "content": "另一段"}]) is None
