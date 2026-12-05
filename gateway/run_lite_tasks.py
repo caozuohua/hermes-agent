@@ -57,7 +57,9 @@ def _body_from_history(event, history):
             if len(matches) == 1:
                 row = matches[0]
     else:
-        row = next((item for item in reversed(history) if item.get("role") == "user"), None)
+        row = next((item for item in reversed(history) if item.get("role") == "user"
+                    and (not event.message_id or (item.get("platform_message_id") or item.get("message_id"))
+                         != str(event.message_id))), None)
     if row is None or row.get("role") not in {"user", "assistant"} or row.get("tool_calls"):
         return None
     if (row.get("observed") or row.get("display_kind") or row.get("_compressed_summary")
@@ -99,3 +101,25 @@ def qpc_reply(event, history):
     if receipt.get("status") == "confirmed" and receipt.get("record_id"):
         return f"已记入 QPC。记录 ID：`{receipt['record_id']}`", receipt
     return f"QPC 写入待确认。请求 ID：`{receipt['request_id']}`。再次执行会先核对已有记录。", receipt
+
+
+async def qpc_turn_result(runner, event, prepared, session_id):
+    """Resume a torn transcript write without submitting a duplicate QPC record."""
+    import asyncio
+    import time
+
+    message_id = str(event.message_id) if event.message_id else None
+    history = prepared.history
+    if message_id and any(
+        (row.get("display_metadata") or {}).get("qpc_inbound_id") == message_id for row in history
+    ):
+        return None
+    reply, receipt = await asyncio.to_thread(qpc_reply, event, history)
+    partial_user_row = message_id and await runner.async_session_store.has_platform_message_id(session_id, message_id)
+    messages = [] if partial_user_row else [runner._hmwa_user_transcript_entry(event, prepared, time.time())]
+    messages.append({
+        "role": "assistant", "content": reply,
+        "display_metadata": {"qpc_receipt": receipt, "qpc_inbound_id": message_id},
+    })
+    return {"final_response": reply, "completed": True, "agent_persisted": False,
+            "history_offset": 0, "messages": messages}

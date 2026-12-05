@@ -138,6 +138,19 @@ async def test_feishu_qpc_admission_delivery_and_durable_receipt(qpc_server, tmp
     assert finals[1][0] == delivered
     assert json.loads(finals[1][1])["qpc_receipt"]["record_id"] == "test-record"
 
+    with sqlite3.connect(tmp_path / "state.db") as db:
+        session_id = db.execute("select session_id from messages where platform_message_id='one'").fetchone()[0]
+    await runner.async_session_store.append_to_transcript(session_id, {
+        "role": "user", "content": "QPC：字面正文\n原样保留", "message_id": "torn",
+        "timestamp": 1796455200,
+    })
+    await deliver(event("torn", "QPC：字面正文\n原样保留"))
+    assert state["posts"] == 1
+    with sqlite3.connect(tmp_path / "state.db") as db:
+        assert db.execute("select count(*) from messages where platform_message_id='torn'").fetchone()[0] == 1
+        recovered = db.execute("select content from messages where role='assistant' order by id desc limit 1").fetchone()[0]
+    assert recovered == adapter.send.await_args.kwargs["content"] == delivered
+
 
 def test_quoted_assistant_text_requires_a_unique_message_in_the_same_transcript():
     from types import SimpleNamespace

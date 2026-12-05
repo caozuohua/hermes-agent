@@ -1959,25 +1959,13 @@ class GatewayTurnMixin:
             # Admission/typing is not execution. All routing, authorization and
             # turn preparation gates have passed when the agent runner is entered.
             event._heartbeat_execution_started = True
-            from gateway.run_lite_tasks import lite_task, qpc_reply
+            from gateway.run_lite_tasks import lite_task, qpc_turn_result
             lite_workflow = lite_task(event, source)
             if lite_workflow == "qpc":
                 self._consume_pending_turn_sidecar_notes(session_key)
-                # A transport replay of an already-persisted turn never issues a second write.
-                if event.message_id and await self.async_session_store.has_platform_message_id(
-                    _run_start_session_id, str(event.message_id),
-                ):
+                agent_result = await qpc_turn_result(self, event, prepared, _run_start_session_id)
+                if agent_result is None:
                     return None
-                reply, receipt = await asyncio.to_thread(qpc_reply, event, history)
-                user_row = self._hmwa_user_transcript_entry(event, prepared, time.time())
-                agent_result = {
-                    "final_response": reply, "completed": True, "agent_persisted": False,
-                    "history_offset": 0,
-                    "messages": [
-                        user_row,
-                        {"role": "assistant", "content": reply, "display_metadata": {"qpc_receipt": receipt}},
-                    ],
-                }
             else:
                 from agent.turn_search_evidence import search_request
                 token = search_request.set(lite_workflow)
