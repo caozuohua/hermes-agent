@@ -4,7 +4,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from agent.turn_search_evidence import apply_search_evidence, search_request
+from agent.turn_search_evidence import apply_search_evidence, search_kind, search_request
+
+
+def test_chinese_adjacent_btc_symbol_uses_the_quote_guard():
+    assert search_kind("看下btc最新行情") == "btc"
+    assert search_kind("继续搜索比特币实时价格") == "btc"
+    assert search_kind("调研后量子加密，及其应用场景") == "research"
 
 
 @pytest.mark.parametrize(

@@ -13,7 +13,8 @@ _LOOKUP = re.compile(
 )
 _STATUS = re.compile(r"(?:搜索工具|联网搜索|web_search|tavily|ddgs).{0,30}(?:检查|体检|可用|正常|工作|能用|状态)"
                      r"|(?:检查|体检|测试|调查).{0,20}(?:搜索工具|web_search)", re.IGNORECASE)
-_BTC = re.compile(r"(?=.*(?:\bbtc\b|比特币))(?=.*(?:现价|报价|当前|最新|实时|行情|现在|today|current|live))", re.I)
+_BTC = re.compile(r"(?=.*(?:(?<![A-Za-z0-9])btc(?![A-Za-z0-9])|比特币))"
+                  r"(?=.*(?:现价|报价|当前|最新|实时|行情|现在|today|current|live))", re.I)
 _REASONS = (
     (r"429|rate.?limit|限流", "触发限流"),
     (r"401|403|permission|unauthori[sz]ed|forbidden|权限", "权限或凭据错误"),
