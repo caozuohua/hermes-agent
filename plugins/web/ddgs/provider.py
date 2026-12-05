@@ -43,9 +43,16 @@ def _run_ddgs_search(query: str, safe_limit: int) -> list[dict[str, Any]]:
     parent via process timeout (#68096).
     """
     from ddgs import DDGS  # type: ignore
+    from hermes_cli.config import load_config
+
+    options: dict[str, Any] = {"max_results": safe_limit}
+    backend = (load_config().get("web") or {}).get("ddgs_backend")
+    if isinstance(backend, str) and backend.strip():
+        options["backend"] = backend.strip()
+
     results: list[dict[str, Any]] = []
     with DDGS(timeout=10) as client:
-        for i, hit in enumerate(client.text(query, max_results=safe_limit)):
+        for i, hit in enumerate(client.text(query, **options)):
             if i >= safe_limit:
                 break
             results.append(title_hit(str(hit.get("title", "")), str(hit.get("href") or hit.get("url") or ""), str(hit.get("body", "")), i + 1))

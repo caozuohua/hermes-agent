@@ -16,3 +16,5 @@ sessions:
   # The daily systemd maintenance job owns pruning under the shared maintenance lock.
   auto_prune: false
   retention_days: 45
+lite_tasks:
+  enabled: true

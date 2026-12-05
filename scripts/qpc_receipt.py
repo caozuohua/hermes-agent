@@ -7,7 +7,7 @@ import argparse
 import hashlib
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import httpx
@@ -64,6 +64,17 @@ class QPCWriter:
             raise ValueError('Exactly the four QPC fields with nonempty text are required')
         if len(fields['标题']) > 50:
             raise ValueError('QPC title must be at most 50 characters')
+        digest = hashlib.sha256(json.dumps([self.root, fields], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        path = self.journal / (digest + '.json')
+        try:
+            return self._submit(fields, dry_run, digest, path)
+        except (httpx.HTTPError, KeyError, OSError, RuntimeError, ValueError) as exc:
+            if dry_run or not path.exists():
+                raise
+            return {'status': 'pending_confirmation', 'request_id': digest, 'written': None,
+                    'error_type': type(exc).__name__}
+
+    def _submit(self, fields, dry_run, digest, path):
         schema = {x['field_name']: x for x in self.items('/fields')}
         for key in fields:
             if key not in schema:
@@ -74,39 +85,29 @@ class QPCWriter:
                     raise ValueError(f'Unknown select value for {key}; schema was not modified')
         if dry_run:
             return {'status': 'validated', 'written': False}
-        digest = hashlib.sha256(json.dumps([self.root, fields], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-        self.journal.mkdir(parents=True, exist_ok=True)
-        path = self.journal / (digest + '.json')
         existing = [r for r in self.items('/records') if self.matches(r, fields)]
         if len(existing) > 1:
             raise RuntimeError('Multiple matching QPC records; reconcile manually')
         if existing:
             record_id = existing[0]['record_id']
+            if not path.exists():
+                atomic_json_write(path, {'status': 'pending_confirmation', 'fields': fields}, mode=0o600)
         elif path.exists():
             return {'status': 'pending_confirmation', 'request_id': digest, 'written': None}
         else:
             atomic_json_write(path, {'status': 'pending_confirmation', 'fields': fields}, mode=0o600)
-            try:
-                record_id = self.call('POST', '/records', json={'fields': fields})['record']['record_id']
-            except Exception as exc:
-                # Record the uncertainty before propagating; another invocation will read before writing.
-                return {'status': 'pending_confirmation', 'request_id': digest, 'written': None,
-                        'error_type': type(exc).__name__}
+            record_id = self.call('POST', '/records', json={'fields': fields})['record']['record_id']
         record = self.call('GET', '/records/' + record_id)['record']
-        if not self.matches(record, fields):
-            raise RuntimeError('QPC read-back differs from requested fields; not confirmed')
+        if record.get('record_id') != record_id or not self.matches(record, fields):
+            raise ValueError('QPC read-back differs from requested record')
         receipt = {'status': 'confirmed', 'record_id': record_id, 'request_id': digest, 'written': True}
         atomic_json_write(path, receipt, mode=0o600)
         return receipt
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--env-file', required=True)
-    parser.add_argument('--record-file', required=True)
-    parser.add_argument('--dry-run', action='store_true')
-    args = parser.parse_args()
-    env = dotenv_values(args.env_file)
+@contextmanager
+def open_qpc_writer(env_file, journal):
+    env = dotenv_values(env_file)
     domain = 'https://open.feishu.cn' if env.get('FEISHU_DOMAIN') == 'feishu' else 'https://open.larksuite.com'
     with httpx.Client(base_url=domain + '/open-apis', timeout=20) as client:
         response = client.post('/auth/v3/tenant_access_token/internal', json={
@@ -116,9 +117,18 @@ def main():
         if body.get('code') != 0:
             raise RuntimeError('QPC authentication failed')
         client.headers['Authorization'] = 'Bearer ' + body['tenant_access_token']
-        from hermes_constants import get_hermes_home
-        writer = QPCWriter(client, env['FEISHU_BITABLE_APP_TOKEN'], env['FEISHU_BITABLE_TABLE_ID'],
-                           get_hermes_home() / 'qpc-receipts')
+        yield QPCWriter(client, env['FEISHU_BITABLE_APP_TOKEN'], env['FEISHU_BITABLE_TABLE_ID'], journal)
+
+
+def main():
+    from hermes_constants import get_hermes_home
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--env-file', required=True)
+    parser.add_argument('--record-file', required=True)
+    parser.add_argument('--dry-run', action='store_true')
+    args = parser.parse_args()
+    with open_qpc_writer(args.env_file, get_hermes_home() / 'qpc-receipts') as writer:
         print(json.dumps(writer.write(json.loads(Path(args.record_file).read_text(encoding='utf-8')), args.dry_run), ensure_ascii=False))
 
 

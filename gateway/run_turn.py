@@ -1959,18 +1959,43 @@ class GatewayTurnMixin:
             # Admission/typing is not execution. All routing, authorization and
             # turn preparation gates have passed when the agent runner is entered.
             event._heartbeat_execution_started = True
-            agent_result = await self._run_agent(
-                message=message_text, context_prompt=prepared.context_prompt, history=history, source=source,
-                session_id=_run_start_session_id, session_key=session_key,
-                run_generation=run_generation, event_message_id=self._reply_anchor_for_event(event),
-                inbound_message_id=str(event.message_id) if event.message_id else None,
-                channel_prompt=event.channel_prompt, moa_config=getattr(event, "_moa_config", None),
-                persist_user_message=prepared.persist_user_message,
-                persist_user_timestamp=prepared.persist_user_timestamp,
-                persist_user_display_kind=prepared.persist_user_display_kind,
-                persist_user_display_metadata={"gateway_input_owner": prepared.persistence_owner},
-                message_type=event.message_type,
-            )
+            from gateway.run_lite_tasks import lite_task, qpc_reply
+            lite_workflow = lite_task(event, source)
+            if lite_workflow == "qpc":
+                self._consume_pending_turn_sidecar_notes(session_key)
+                # A transport replay of an already-persisted turn never issues a second write.
+                if event.message_id and await self.async_session_store.has_platform_message_id(
+                    _run_start_session_id, str(event.message_id),
+                ):
+                    return None
+                reply, receipt = await asyncio.to_thread(qpc_reply, event, history)
+                user_row = self._hmwa_user_transcript_entry(event, prepared, time.time())
+                agent_result = {
+                    "final_response": reply, "completed": True, "agent_persisted": False,
+                    "history_offset": 0,
+                    "messages": [
+                        user_row,
+                        {"role": "assistant", "content": reply, "display_metadata": {"qpc_receipt": receipt}},
+                    ],
+                }
+            else:
+                from agent.turn_search_evidence import search_request
+                token = search_request.set(lite_workflow)
+                try:
+                    agent_result = await self._run_agent(
+                        message=message_text, context_prompt=prepared.context_prompt, history=history, source=source,
+                        session_id=_run_start_session_id, session_key=session_key,
+                        run_generation=run_generation, event_message_id=self._reply_anchor_for_event(event),
+                        inbound_message_id=str(event.message_id) if event.message_id else None,
+                        channel_prompt=event.channel_prompt, moa_config=getattr(event, "_moa_config", None),
+                        persist_user_message=prepared.persist_user_message,
+                        persist_user_timestamp=prepared.persist_user_timestamp,
+                        persist_user_display_kind=prepared.persist_user_display_kind,
+                        persist_user_display_metadata={"gateway_input_owner": prepared.persistence_owner},
+                        message_type=event.message_type,
+                    )
+                finally:
+                    search_request.reset(token)
             _turn_seconds = time.monotonic() - _turn_started_monotonic
 
             await self._hmwa_stop_typing_for_turn(event, source)

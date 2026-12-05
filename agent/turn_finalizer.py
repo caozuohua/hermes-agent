@@ -478,6 +478,9 @@ def finalize_turn(
         final_response, _recovered_from_stream = _recover_final_from_stream(
             agent, final_response, interrupted, failed
         )
+        if not interrupted and not str(_turn_exit_reason).startswith("text_response("):
+            from agent.turn_search_evidence import apply_search_evidence
+            final_response = apply_search_evidence(final_response, messages)
         _close_transcript_tail(agent, messages, final_response, interrupted, _recovered_from_stream)
         if not interrupted and not failed:
             _micro_compact_after_turn(agent, messages, final_response, logger)

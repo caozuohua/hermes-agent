@@ -311,6 +311,42 @@ def web_search_tool(query: str, limit: int = 5) -> str:
         return _finish_debug("web_search_tool", debug_call_data, f"Error searching web: {str(e)}")
 
 
+def _configured_search_fallback(primary: str, query: str, limit: int) -> dict | None:
+    """Try the configured alternates in order, before the built-in keyless rescue."""
+    from tools.interrupt import is_interrupted
+
+    backends = _load_web_config().get("search_fallback_backends")
+    if not isinstance(backends, list):
+        return None
+
+    attempted = {primary}
+    for entry in backends:
+        if is_interrupted():
+            return {"success": False, "error": "Interrupted"}
+        if not isinstance(entry, str):
+            continue
+        name = entry.strip().lower()
+        if not name or name in attempted:
+            continue
+        attempted.add(name)
+
+        provider = _registered_web_provider(name)
+        if provider is None or not _probe(provider, "supports_search") or not _provider_is_ready(provider):
+            continue
+        try:
+            response = provider.search(query, limit)
+        except Exception:
+            logger.debug("web_search fallback %r raised", name, exc_info=True)
+            continue
+        if response.get("success") and response.get("data", {}).get("web"):
+            logger.info("Web search fallback from %s to %s returned results", primary, name)
+            response["data"]["fallback_backend"] = name
+            return response
+    if is_interrupted():
+        return {"success": False, "error": "Interrupted"}
+    return None
+
+
 def _memoized_search(provider, query: str, limit: int) -> dict:
     """TTL memo + single-flight around the paid vendor call (tools/web_result_cache.py); sits after every
     safety/config check. The provider is asked for the BUCKETED count so near-identical limits share an entry;
@@ -320,14 +356,24 @@ def _memoized_search(provider, query: str, limit: int) -> dict:
 
     def _paid_search() -> tuple[dict, bool]:
         fetch_limit = bucket_limit(limit)
+        failure = None
         try:
             resp = provider.search(query, fetch_limit)
-        except Exception as exc:  # noqa: BLE001 — candidate for rescue
-            if not _rescue_eligible(provider):
-                raise
-            return _rescue_search(provider.name, str(exc), query, fetch_limit), True
-        if not resp.get("success") and _rescue_eligible(provider):
-            return _rescue_search(provider.name, str(resp.get("error", "")), query, fetch_limit), True
+        except Exception as exc:  # noqa: BLE001 — candidate for fallback
+            failure = exc
+            error = str(exc)
+        else:
+            if resp.get("success"):
+                return resp, False
+            error = str(resp.get("error", ""))
+
+        fallback = _configured_search_fallback(provider.name, query, limit)
+        if fallback is not None:
+            return fallback, True
+        if _rescue_eligible(provider):
+            return _rescue_search(provider.name, error, query, fetch_limit), True
+        if failure is not None:
+            raise failure
         return resp, False
 
     response_data = search_memo.lookup(provider.name, query, limit)

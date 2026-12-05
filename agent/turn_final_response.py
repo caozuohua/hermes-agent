@@ -223,6 +223,12 @@ def finish_text_response(
         final_response = None
         return _verdict("continue")
 
+    from agent.turn_search_evidence import apply_search_evidence
+    checked_response = apply_search_evidence(final_response, messages)
+    if checked_response != final_response:
+        final_response = checked_response
+        final_msg["content"] = checked_response
+
     append_message(messages, final_msg)
     # Make the answer durable before leaving the loop (_DB_PERSISTED_MARKER keeps
     # _persist_session idempotent). Failure must NOT abort the turn: finalize retries.

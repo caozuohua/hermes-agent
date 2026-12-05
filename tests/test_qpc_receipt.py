@@ -1,5 +1,7 @@
 import json
+import sqlite3
 import threading
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
@@ -65,12 +67,73 @@ def test_real_http_requires_readback_and_never_blindly_reposts(qpc_server, tmp_p
     state['mode'] = mode
     writer = QPCWriter(client, 'isolated-app', 'isolated-table', tmp_path)
     fields = {'个人知识类型': '事实C', '标题': 'test', '原始记录': 'isolated content', '状态': '待整理'}
-    if mode == 'mismatch':
-        with pytest.raises(RuntimeError, match='read-back differs'):
-            writer.write(fields)
-        return
     result = writer.write(fields)
     assert result['status'] == ('confirmed' if mode == 'success' else 'pending_confirmation')
+    if mode != 'success':
+        assert result['request_id'] and not result.get('record_id')
     result = writer.write(fields)
     assert state['posts'] == 1
-    assert result['status'] == ('pending_confirmation' if mode == 'denied' else 'confirmed')
+    assert result['status'] == ('pending_confirmation' if mode in {'denied', 'mismatch'} else 'confirmed')
+
+
+@pytest.mark.asyncio
+async def test_feishu_qpc_admission_delivery_and_durable_receipt(qpc_server, tmp_path, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    import gateway.run as gateway_run
+    from gateway.config import GatewayConfig, Platform, PlatformConfig
+    from gateway.platforms.base import SendResult
+    from gateway.platforms.event import MessageEvent
+    from gateway.session import SessionSource
+    from plugins.platforms.feishu.adapter import FeishuAdapter
+
+    client, state = qpc_server
+    state['mode'] = 'lost_reply'
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("FEISHU_ALLOWED_USERS", "ou_fixture_allowed")
+    monkeypatch.setenv("FEISHU_UNAUTHORIZED_DM", "ignore")
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    (tmp_path / "config.yaml").write_text("lite_tasks:\n  enabled: true\n", encoding="utf-8")
+
+    @contextmanager
+    def fixture_writer(_env_file, journal):
+        yield QPCWriter(client, "isolated-app", "isolated-table", journal)
+
+    monkeypatch.setattr("scripts.qpc_receipt.open_qpc_writer", fixture_writer)
+    runner = gateway_run.GatewayRunner(GatewayConfig())
+    adapter = FeishuAdapter(PlatformConfig(enabled=True, typing_indicator=False))
+    adapter.send = AsyncMock(return_value=SendResult(success=True, message_id="fixture-response"))
+    adapter.set_message_handler(runner._handle_message)
+    runner.adapters[Platform.FEISHU] = adapter
+    runner._run_agent = AsyncMock(side_effect=AssertionError("QPC bypasses the model"))
+
+    def event(message_id, text, user_id="ou_fixture_allowed", quote=None):
+        return MessageEvent(
+            text=text, message_id=message_id, reply_to_message_id=quote,
+            source=SessionSource(platform=Platform.FEISHU, chat_id=user_id, user_id=user_id, chat_type="dm"),
+        )
+
+    async def deliver(message):
+        await adapter.handle_message(message)
+        while adapter._background_tasks:
+            await asyncio.gather(*list(adapter._background_tasks))
+
+    await deliver(event("forbidden", "QPC：不得写入", "ou_fixture_other"))
+    assert state["posts"] == 0
+    await deliver(event("one", "QPC：字面正文\n原样保留"))
+    assert "待确认" in adapter.send.await_args.kwargs["content"]
+    await deliver(event("one", "QPC：字面正文\n原样保留"))
+    assert state["posts"] == 1
+    await deliver(event("two", "录入 QPC", quote="one"))
+    assert state["posts"] == 1
+    delivered = adapter.send.await_args.kwargs["content"]
+    assert "已记入 QPC" in delivered and "test-record" in delivered
+    await deliver(event("three", "录入 QPC", quote="foreign-message"))
+    assert "哪段内容" in adapter.send.await_args.kwargs["content"]
+    assert state["posts"] == 1
+    with sqlite3.connect(tmp_path / "state.db") as db:
+        finals = db.execute("select content, display_metadata from messages where role='assistant' order by id").fetchall()
+    assert len(finals) == 3
+    assert finals[1][0] == delivered
+    assert json.loads(finals[1][1])["qpc_receipt"]["record_id"] == "test-record"
