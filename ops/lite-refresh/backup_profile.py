@@ -34,15 +34,28 @@ def backup(home, destination):
             if source.exists():
                 archive.add(source, arcname=name)
     os.chmod(destination / 'profile.tar.gz', 0o600)
+    preserved_symlinks = 0
     with tempfile.TemporaryDirectory(prefix='hermes-restore-') as restored:
         with tarfile.open(destination / 'profile.tar.gz') as archive:
-            archive.extractall(restored, filter='data')
+            members = []
+            for member in archive.getmembers():
+                if member.issym():
+                    # Production links can address immutable releases outside this
+                    # archive. Keep their exact targets, but do not recreate them in
+                    # the isolated restore check or relax tarfile's data filter.
+                    if os.readlink(home / member.name) != member.linkname:
+                        raise RuntimeError(f'Profile link changed during backup: {member.name}')
+                    preserved_symlinks += 1
+                else:
+                    members.append(member)
+            archive.extractall(restored, members=members, filter='data')
         for name in ('config.yaml', 'memories/MEMORY.md', 'memories/USER.md'):
             if (home / name).is_file():
-                assert (Path(restored) / name).read_bytes() == (home / name).read_bytes()
+                if not (home / name).is_symlink():
+                    assert (Path(restored) / name).read_bytes() == (home / name).read_bytes()
     manifest = {'created_at': datetime.now(timezone.utc).isoformat(), 'counts': counts,
                 'sha256': {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in destination.iterdir() if p.is_file()},
-                'restore_check': 'passed'}
+                'restore_check': 'passed', 'preserved_symlinks': preserved_symlinks}
     (destination / 'manifest.json').write_text(json.dumps(manifest, indent=2))
     os.chmod(destination / 'manifest.json', 0o600)
     return manifest
